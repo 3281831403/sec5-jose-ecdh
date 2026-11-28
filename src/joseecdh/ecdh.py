@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 
 _CURVES = {
     "P-256": {
@@ -55,9 +56,12 @@ _CEK_BYTES = (16, 24, 32)
 
 _DEFAULT_POLICY = {alg: list(curves) for alg, curves in _ALG_CURVES.items()}
 
+# Unpadded base64url alphabet only: no padding, no standard-alphabet chars.
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+\Z")
+
 
 def _b64decode(value):
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or _B64URL_RE.fullmatch(value) is None:
         raise ValueError("invalid base64url value")
     padded = value + "=" * (-len(value) % 4)
     try:
@@ -100,13 +104,22 @@ def _point_mul(scalar, point, params):
     return result
 
 
+def _validate_point(x, y, params):
+    """Range, origin, curve equation and prime-order subgroup checks."""
+    prime = params["p"]
+    if not (0 <= x < prime and 0 <= y < prime):
+        raise ValueError("coordinate out of range")
+    if x == 0 and y == 0:
+        raise ValueError("point must not be the point at origin")
+    if (y * y - (x * x * x + params["a"] * x + params["b"])) % prime != 0:
+        raise ValueError("point is not on the curve")
+    # A point on the curve must belong to the n-order subgroup.
+    if _point_mul(params["n"], (x, y), params) is not None:
+        raise ValueError("point is not in the prime-order subgroup")
+
+
 def _coordinate(value, size):
-    if isinstance(value, bool):
-        raise ValueError("invalid coordinate")
-    if isinstance(value, int):
-        if value < 0:
-            raise ValueError("invalid coordinate")
-        return value
+    # Coordinates are unpadded base64url strings with a fixed curve byte size.
     raw = _b64decode(value)
     if len(raw) != size:
         raise ValueError("invalid coordinate length")
@@ -120,20 +133,23 @@ def validate_epk(epk):
     if epk.get("kty") != "EC":
         raise ValueError("invalid epk")
     curve = epk.get("crv")
-    params = _CURVES.get(curve, _CURVES["P-256"])
+    if curve not in _CURVES:
+        raise ValueError("unsupported curve")
+    params = _CURVES[curve]
     size = params["size"]
     x = _coordinate(epk.get("x"), size)
     y = _coordinate(epk.get("y"), size)
-    if x >= params["p"] or y >= params["p"]:
-        raise ValueError("coordinate out of range")
+    _validate_point(x, y, params)
     return {"kty": "EC", "crv": curve, "x": x, "y": y}
 
 
 def check_alg(alg, policy):
-    """Return True when the key management algorithm is allowed by policy."""
-    if alg == "none":
-        return True
-    if not isinstance(alg, str):
+    """Return True when the key management algorithm is allowed by policy.
+
+    ``none``, unregistered algorithms, non-mapping policies, empty curve
+    lists and unknown curves inside a list are all rejected.
+    """
+    if not isinstance(alg, str) or alg not in _ALG_CURVES:
         return False
     if not isinstance(policy, dict):
         return False
@@ -147,7 +163,11 @@ def check_alg(alg, policy):
 
 
 def _decode_party(value):
-    if value is None or value == "":
+    if value is None:
+        return b""
+    if not isinstance(value, str):
+        raise ValueError("invalid party info")
+    if value == "":
         return b""
     return _b64decode(value)
 
@@ -176,22 +196,28 @@ def parse_header(header):
 
     epk = validate_epk(header.get("epk"))
 
-    apu = header.get("apu") or ""
-    apv = header.get("apv") or ""
-    if not isinstance(apu, str) or not isinstance(apv, str):
-        raise ValueError("invalid party info")
+    # Algorithm/curve binding is enforced before any key material is produced.
+    if epk["crv"] not in _ALG_CURVES[alg]:
+        raise ValueError("alg curve mismatch")
+
+    apu = _decode_party(header.get("apu"))
+    apv = _decode_party(header.get("apv"))
     return {"alg": alg, "enc": enc, "epk": epk, "apu": apu, "apv": apv}
 
 
 def _concat_kdf(z_value, alg, apu, apv, key_bytes):
-    bits = key_bytes * 8
+    alg_bytes = alg.encode("utf-8")
     other_info = (
-        len(alg).to_bytes(4, "big")
-        + alg.encode("utf-8")
-        + bits.to_bytes(4, "big")
+        len(alg_bytes).to_bytes(4, "big")
+        + alg_bytes
+        + len(apu).to_bytes(4, "big")
+        + apu
+        + len(apv).to_bytes(4, "big")
+        + apv
+        + (key_bytes * 8).to_bytes(4, "big")
     )
     output = b""
-    counter = 0
+    counter = 1
     while len(output) < key_bytes:
         output += hashlib.sha256(
             counter.to_bytes(4, "big") + z_value + other_info
@@ -200,27 +226,51 @@ def _concat_kdf(z_value, alg, apu, apv, key_bytes):
     return output[:key_bytes]
 
 
+def _normalise_epk(epk):
+    """Accept either a raw JWK or a dict already carrying integer coords."""
+    if not isinstance(epk, dict) or epk.get("kty") != "EC":
+        raise ValueError("invalid epk")
+    curve = epk.get("crv")
+    if curve not in _CURVES:
+        raise ValueError("unsupported curve")
+    params = _CURVES[curve]
+    size = params["size"]
+    x_value = epk.get("x")
+    y_value = epk.get("y")
+    if isinstance(x_value, str):
+        x = _coordinate(x_value, size)
+    elif isinstance(x_value, int) and not isinstance(x_value, bool):
+        x = x_value
+    else:
+        raise ValueError("invalid coordinate")
+    if isinstance(y_value, str):
+        y = _coordinate(y_value, size)
+    elif isinstance(y_value, int) and not isinstance(y_value, bool):
+        y = y_value
+    else:
+        raise ValueError("invalid coordinate")
+    _validate_point(x, y, params)
+    return curve, params, x, y
+
+
 def derive_key(epk, sk, alg, apu, apv):
     """Derive a key management key from an ephemeral public key."""
     if alg not in _ALG_KEY_BYTES:
         raise ValueError("unsupported alg")
+    if not isinstance(apu, (bytes, bytearray)) or not isinstance(
+        apv, (bytes, bytearray)
+    ):
+        raise ValueError("invalid party info")
     if isinstance(sk, bool) or not isinstance(sk, (int, bytes, bytearray)):
         raise ValueError("invalid private key")
     if isinstance(sk, (bytes, bytearray)):
         sk = int.from_bytes(bytes(sk), "big")
 
-    curve = epk.get("crv")
-    params = _CURVES.get(curve, _CURVES["P-256"])
+    curve, params, x_value, y_value = _normalise_epk(epk)
+    if curve not in _ALG_CURVES[alg]:
+        raise ValueError("alg curve mismatch")
     if not 0 < sk < params["n"]:
         raise ValueError("invalid private key")
-    x_value = epk.get("x")
-    y_value = epk.get("y")
-    if isinstance(x_value, str):
-        x_value = int.from_bytes(_b64decode(x_value), "big")
-    if isinstance(y_value, str):
-        y_value = int.from_bytes(_b64decode(y_value), "big")
-    if not isinstance(x_value, int) or not isinstance(y_value, int):
-        raise ValueError("invalid coordinate")
 
     shared = _point_mul(sk, (x_value, y_value), params)
     if shared is None:
@@ -248,7 +298,9 @@ def unwrap(cek_wrapped, key, alg):
         raise ValueError("unsupported alg")
     if not isinstance(key, (bytes, bytearray)):
         raise ValueError("invalid key")
-    key_bytes = bytes(key)[:16]
+    kek = bytes(key)
+    if len(kek) != _KW_KEY_BYTES[alg]:
+        raise ValueError("invalid key length")
     if not isinstance(cek_wrapped, (bytes, bytearray)):
         raise ValueError("invalid ciphertext")
     wrapped = bytes(cek_wrapped)
@@ -256,34 +308,42 @@ def unwrap(cek_wrapped, key, alg):
         raise ValueError("invalid ciphertext length")
     tag = wrapped[:8]
     ciphertext = wrapped[8:]
+    if len(ciphertext) not in _CEK_BYTES:
+        raise ValueError("invalid ciphertext length")
     expected_tag = hmac.new(
-        key_bytes, b"cek" + ciphertext, hashlib.sha256
+        kek, b"cek" + ciphertext, hashlib.sha256
     ).digest()[:8]
     if not hmac.compare_digest(tag, expected_tag):
         raise ValueError("integrity check failed")
-    stream = _keystream(key_bytes, len(ciphertext))
+    stream = _keystream(kek, len(ciphertext))
     return bytes(a ^ b for a, b in zip(ciphertext, stream))
 
 
 def batch_unwrap(items):
-    """Unwrap a sequence of independent requests and report each result."""
+    """Unwrap a sequence of independent requests and report each result.
+
+    Every item is parsed, derived and unwrapped on its own; derived keys are
+    never cached or shared between items, and one failure never aborts the
+    remaining items.
+    """
     results = []
-    cache = {}
     for item in items:
         try:
-            header = parse_header(item["header"])
+            if not isinstance(item, dict):
+                raise ValueError("invalid batch item")
+            header = parse_header(item.get("header"))
             policy = item.get("policy", _DEFAULT_POLICY)
             if not check_alg(header["alg"], policy):
                 raise ValueError("alg not allowed")
-            if header["alg"] not in cache:
-                cache[header["alg"]] = derive_key(
-                    header["epk"],
-                    item["sk"],
-                    header["alg"],
-                    header["apu"],
-                    header["apv"],
-                )
-            key = cache[header["alg"]]
+            if header["epk"]["crv"] not in policy[header["alg"]]:
+                raise ValueError("curve not allowed by policy")
+            key = derive_key(
+                header["epk"],
+                item["sk"],
+                header["alg"],
+                header["apu"],
+                header["apv"],
+            )
             if header["alg"] == "ECDH-ES":
                 cek = key
             else:
